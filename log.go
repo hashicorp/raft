@@ -93,6 +93,11 @@ type Log struct {
 	// program is also a good idea.
 	Extensions []byte
 
+	// instrumentationOrigin is ephemeral metadata set after a committed log is
+	// loaded for application. It is intentionally unexported so encoders do not
+	// persist it or change the replicated wire/storage representation.
+	instrumentationOrigin InstrumentationOrigin
+
 	// AppendedAt stores the time the leader first appended this log to it's
 	// LogStore. Followers will observe the leader's time. It is not used for
 	// coordination or as part of the replication protocol at all. It exists only
@@ -105,6 +110,13 @@ type Log struct {
 	// delivering to followers although the current implementation happens to do
 	// this.
 	AppendedAt time.Time
+}
+
+// InstrumentationOrigin reports whether this in-memory application came from
+// live commit processing or startup replay. It is diagnostic metadata and is
+// never part of persistence or protocol decisions.
+func (l *Log) InstrumentationOrigin() InstrumentationOrigin {
+	return l.instrumentationOrigin
 }
 
 // LogStore is used to provide an interface for storing

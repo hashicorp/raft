@@ -6,6 +6,7 @@ package raft
 import (
 	"sort"
 	"sync"
+	"time"
 )
 
 // Commitment is used to advance the leader's commit index. The leader and
@@ -24,6 +25,13 @@ type commitment struct {
 	// majority of the cluster before this leader may mark anything committed
 	// (per Raft's commitment rule)
 	startIndex uint64
+	// instrumentation observes the result of the existing quorum calculation
+	// while its lock already serializes commitIndex. It never feeds back into
+	// the calculation or notification path.
+	instrumentation *instrumentation
+	term            uint64
+	leadershipEpoch uint64
+	sequence        uint64
 }
 
 // newCommitment returns a commitment struct that notifies the provided
@@ -98,7 +106,32 @@ func (c *commitment) recalculate() {
 	quorumMatchIndex := matched[(len(matched)-1)/2]
 
 	if quorumMatchIndex > c.commitIndex && quorumMatchIndex >= c.startIndex {
+		oldCommitIndex := c.commitIndex
+		if !c.instrumentation.active() {
+			c.commitIndex = quorumMatchIndex
+			asyncNotifyCh(c.commitCh)
+			return
+		}
+
+		before := time.Now()
 		c.commitIndex = quorumMatchIndex
+		after := time.Now()
+		c.sequence++
+		c.instrumentation.emit(InstrumentationEvent{
+			Type:                 InstrumentationQuorumCommitAdvanced,
+			Stream:               InstrumentationStreamCommitment,
+			StreamInstance:       c.leadershipEpoch,
+			Sequence:             c.sequence,
+			SourceWindowStart:    before,
+			SourceWindowEnd:      after,
+			LeadershipEpoch:      c.leadershipEpoch,
+			LeadershipEpochKnown: c.leadershipEpoch != 0,
+			Term:                 c.term,
+			TermKnown:            true,
+			OldIndex:             oldCommitIndex,
+			NewIndex:             quorumMatchIndex,
+			Origin:               InstrumentationOriginLive,
+		})
 		asyncNotifyCh(c.commitCh)
 	}
 }

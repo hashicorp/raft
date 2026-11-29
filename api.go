@@ -83,6 +83,10 @@ var (
 type Raft struct {
 	raftState
 
+	// instrumentation publishes bounded, non-blocking observations and never
+	// participates in protocol decisions.
+	instrumentation *instrumentation
+
 	// protocolVersion is used to inter-operate with Raft servers running
 	// different versions of the library. See comments in config.go for more
 	// details.
@@ -554,6 +558,7 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 	_, transportSupportPreVote := trans.(WithPreVote)
 	// Create Raft struct.
 	r := &Raft{
+		instrumentation:       newInstrumentation(conf.InstrumentationCh),
 		protocolVersion:       protocolVersion,
 		applyCh:               applyCh,
 		fsm:                   fsm,
@@ -585,6 +590,8 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 		noLegacyTelemetry:     conf.NoLegacyTelemetry,
 		RestoreCommittedLogs:  conf.RestoreCommittedLogs,
 	}
+	r.instrumentation.nodeID = localID
+	r.instrumentation.enabled.Store(false)
 	if !transportSupportPreVote && !conf.PreVoteDisabled {
 		r.logger.Warn("pre-vote is disabled because it is not supported by the Transport")
 	}
@@ -597,6 +604,8 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 	// Restore the current term and the last log.
 	r.setCurrentTerm(currentTerm)
 	r.setLastLog(lastLog.Index, lastLog.Term)
+	r.instrumentation.enabled.Store(true)
+	r.emitInstrumentationBaseline()
 
 	// Attempt to restore a snapshot if there are any.
 	if err := r.restoreSnapshot(); err != nil {
@@ -623,7 +632,6 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 	r.logger.Info("initial configuration",
 		"index", r.configurations.latestIndex,
 		"servers", hclog.Fmt("%+v", r.configurations.latest.Servers))
-
 	// Setup a heartbeat fast-path to avoid head-of-line
 	// blocking where possible. It MUST be safe for this
 	// to be called concurrently with a blocking RPC.
@@ -749,8 +757,8 @@ func (r *Raft) restoreFromCommittedLogs() error {
 		commitIndex = lastIndex
 	}
 
-	r.setCommitIndex(commitIndex)
-	r.processLogs(commitIndex, nil)
+	r.advanceCommitIndex(commitIndex, InstrumentationOriginRecovery)
+	r.processLogs(commitIndex, nil, InstrumentationOriginRecovery)
 	return nil
 }
 
