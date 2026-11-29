@@ -58,6 +58,10 @@ type FileSnapshotSink struct {
 	buffered  *bufio.Writer
 
 	closed bool
+	// closeErr remembers the result of the first Close so that a
+	// second, idempotent Close reports the same error instead of
+	// hiding it.
+	closeErr error
 }
 
 // fileSnapshotMeta is stored on disk. We also put a CRC
@@ -394,12 +398,16 @@ func (s *FileSnapshotSink) Write(b []byte) (int, error) {
 }
 
 // Close is used to indicate a successful end.
-func (s *FileSnapshotSink) Close() error {
-	// Make sure close is idempotent
+func (s *FileSnapshotSink) Close() (err error) {
+	// Make sure close is idempotent, but remember the result of the
+	// first close: a caller that closed the sink early (for example an
+	// FSMSnapshot.Persist that defers Close) may have dropped the error,
+	// and a second Close must report it instead of hiding the failure.
 	if s.closed {
-		return nil
+		return s.closeErr
 	}
 	s.closed = true
+	defer func() { s.closeErr = err }()
 
 	// Close the open handles
 	if err := s.finalize(); err != nil {
