@@ -91,6 +91,7 @@ func (e errorFuture) Index() uint64 {
 // to provide an error in the future.
 type deferError struct {
 	err        error
+	errSet     bool
 	errCh      chan error
 	responded  bool
 	ShutdownCh chan struct{}
@@ -101,20 +102,29 @@ func (d *deferError) init() {
 }
 
 func (d *deferError) Error() error {
-	if d.err != nil {
-		// Note that when we've received a nil error, this
-		// won't trigger, but the channel is closed after
-		// send so we'll still return nil below.
+	if d.errSet {
 		return d.err
 	}
 	if d.errCh == nil {
 		panic("waiting for response on nil channel")
 	}
+
+	// Prefer a response that was published before Error started. In
+	// particular, a successful nil response must remain authoritative even if
+	// shutdown happened before the caller inspected the future.
+	select {
+	case d.err = <-d.errCh:
+		d.errSet = true
+		return d.err
+	default:
+	}
+
 	select {
 	case d.err = <-d.errCh:
 	case <-d.ShutdownCh:
 		d.err = ErrRaftShutdown
 	}
+	d.errSet = true
 	return d.err
 }
 

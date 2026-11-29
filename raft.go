@@ -99,13 +99,32 @@ type leaderState struct {
 
 // setLeader is used to modify the current leader Address and ID of the cluster
 func (r *Raft) setLeader(leaderAddr ServerAddress, leaderID ServerID) {
+	observed := r.instrumentation.active()
 	r.leaderLock.Lock()
 	oldLeaderAddr := r.leaderAddr
-	r.leaderAddr = leaderAddr
 	oldLeaderID := r.leaderID
+	var before time.Time
+	if observed {
+		before = time.Now()
+	}
+	r.leaderAddr = leaderAddr
 	r.leaderID = leaderID
+	var after time.Time
+	if observed {
+		after = time.Now()
+	}
 	r.leaderLock.Unlock()
 	if oldLeaderAddr != leaderAddr || oldLeaderID != leaderID {
+		r.instrumentation.emit(InstrumentationEvent{
+			Type:              InstrumentationLeaderChanged,
+			Stream:            InstrumentationStreamRaftState,
+			SourceWindowStart: before,
+			SourceWindowEnd:   after,
+			OldLeaderID:       oldLeaderID,
+			LeaderID:          leaderID,
+			LeaderKnown:       leaderID != "",
+			Origin:            InstrumentationOriginLive,
+		})
 		r.observe(LeaderObservation{Leader: leaderAddr, LeaderAddr: leaderAddr, LeaderID: leaderID})
 	}
 }
@@ -458,6 +477,9 @@ func (r *Raft) setupLeaderState() {
 	r.leaderState.commitment = newCommitment(r.leaderState.commitCh,
 		r.configurations.latest,
 		r.getLastIndex()+1 /* first index that may be committed in this term */)
+	r.leaderState.commitment.instrumentation = r.instrumentation
+	r.leaderState.commitment.term = r.getCurrentTerm()
+	r.leaderState.commitment.leadershipEpoch, _ = r.instrumentation.currentLeadershipEpoch(true)
 	r.leaderState.inflight = list.New()
 	r.leaderState.replState = make(map[ServerID]*followerReplication)
 	r.leaderState.notify = make(map[*verifyFuture]struct{})
@@ -788,7 +810,7 @@ func (r *Raft) leaderLoop() {
 			// Process the newly committed entries
 			oldCommitIndex := r.getCommitIndex()
 			commitIndex := r.leaderState.commitment.getCommitIndex()
-			r.setCommitIndex(commitIndex)
+			r.advanceCommitIndex(commitIndex, InstrumentationOriginLive)
 
 			// New configuration has been committed, set it as the committed
 			// value.
@@ -823,7 +845,7 @@ func (r *Raft) leaderLoop() {
 
 			// Process the group
 			if len(groupReady) != 0 {
-				r.processLogs(lastIdxInGroup, groupFutures)
+				r.processLogs(lastIdxInGroup, groupFutures, InstrumentationOriginLive)
 
 				for _, e := range groupReady {
 					r.leaderState.inflight.Remove(e)
@@ -1293,7 +1315,11 @@ func (r *Raft) dispatchLogs(applyLogs []*logFuture) {
 // pass futures=nil.
 // Leaders call this when entries are committed. They pass the futures from any
 // inflight logs.
-func (r *Raft) processLogs(index uint64, futures map[uint64]*logFuture) {
+func (r *Raft) processLogs(
+	index uint64,
+	futures map[uint64]*logFuture,
+	origin InstrumentationOrigin,
+) {
 	// Reject logs we've applied already
 	lastApplied := r.getLastApplied()
 	if index <= lastApplied {
@@ -1322,18 +1348,26 @@ func (r *Raft) processLogs(index uint64, futures map[uint64]*logFuture) {
 	// Apply all the preceding logs
 	for idx := lastApplied + 1; idx <= index; idx++ {
 		var preparedLog *commitTuple
+		var currentLog *Log
 		// Get the log, either from the future or from our log store
 		future, futureOk := futures[idx]
 		if futureOk {
-			preparedLog = r.prepareLog(&future.log, future)
+			currentLog = &future.log
 		} else {
-			l := new(Log)
-			if err := r.logs.GetLog(idx, l); err != nil {
+			currentLog = new(Log)
+			if err := r.logs.GetLog(idx, currentLog); err != nil {
 				r.logger.Error("failed to get log", "index", idx, "error", err)
 				panic(err)
 			}
-			preparedLog = r.prepareLog(l, nil)
 		}
+
+		// The leader future can own the same Log value that a LogStore retains.
+		// Keep ephemeral FSM metadata on a per-application copy so observation
+		// cannot race with replication reads or mutate persisted log ownership.
+		fsmLog := *currentLog
+		r.emitEntryMetadata(&fsmLog, origin)
+		fsmLog.instrumentationOrigin = origin
+		preparedLog = r.prepareLog(&fsmLog, future)
 
 		switch {
 		case preparedLog != nil:
@@ -1500,14 +1534,23 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 		} else {
 			var prevLog Log
 			if err := r.logs.GetLog(a.PrevLogEntry, &prevLog); err != nil {
-				r.logger.Warn("failed to get previous log",
-					"previous-index", a.PrevLogEntry,
-					"last-index", lastIdx,
-					"error", err)
-				resp.NoRetryBackoff = true
-				return
+				// The entry at the snapshot boundary may have been
+				// compacted away; the snapshot's term is authoritative
+				// for exactly that index. Other storage errors still reject
+				// the request and retain their diagnostic below.
+				lastSnapIdx, lastSnapTerm := r.getLastSnapshot()
+				if !errors.Is(err, ErrLogNotFound) || a.PrevLogEntry != lastSnapIdx {
+					r.logger.Warn("failed to get previous log",
+						"previous-index", a.PrevLogEntry,
+						"last-index", lastIdx,
+						"error", err)
+					resp.NoRetryBackoff = true
+					return
+				}
+				prevLogTerm = lastSnapTerm
+			} else {
+				prevLogTerm = prevLog.Term
 			}
-			prevLogTerm = prevLog.Term
 		}
 
 		if a.PrevLogTerm != prevLogTerm {
@@ -1589,11 +1632,11 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 	if a.LeaderCommitIndex > 0 && a.LeaderCommitIndex > r.getCommitIndex() {
 		start := time.Now()
 		idx := min(a.LeaderCommitIndex, r.getLastIndex())
-		r.setCommitIndex(idx)
+		r.advanceCommitIndex(idx, InstrumentationOriginLive)
 		if r.configurations.latestIndex <= idx {
 			r.setCommittedConfiguration(r.configurations.latest, r.configurations.latestIndex)
 		}
-		r.processLogs(idx, nil)
+		r.processLogs(idx, nil, InstrumentationOriginLive)
 		metrics.MeasureSince([]string{"raft", "rpc", "appendEntries", "processLogs"}, start)
 	}
 
@@ -2162,11 +2205,35 @@ func (r *Raft) persistVote(term uint64, candidate []byte) error {
 
 // setCurrentTerm is used to set the current term in a durable manner.
 func (r *Raft) setCurrentTerm(t uint64) {
+	oldTerm := r.getCurrentTerm()
 	// Persist to disk first
 	if err := r.stable.SetUint64(keyCurrentTerm, t); err != nil {
 		panic(fmt.Errorf("failed to save current term: %v", err))
 	}
+
+	observed := r.instrumentation.active() && oldTerm != t
+	var before time.Time
+	if observed {
+		before = time.Now()
+	}
 	r.raftState.setCurrentTerm(t)
+	var after time.Time
+	if observed {
+		after = time.Now()
+	}
+	if oldTerm != t {
+		r.instrumentation.emit(InstrumentationEvent{
+			Type:              InstrumentationTermChanged,
+			Stream:            InstrumentationStreamRaftState,
+			SourceWindowStart: before,
+			SourceWindowEnd:   after,
+			OldTerm:           oldTerm,
+			OldTermKnown:      false,
+			Term:              t,
+			TermKnown:         true,
+			Origin:            InstrumentationOriginLive,
+		})
+	}
 }
 
 // setState is used to update the current state. Any state
@@ -2175,8 +2242,32 @@ func (r *Raft) setCurrentTerm(t uint64) {
 func (r *Raft) setState(state RaftState) {
 	r.setLeader("", "")
 	oldState := r.getState()
+	observed := r.instrumentation.active() && oldState != state
+	var before time.Time
+	if observed {
+		before = time.Now()
+	}
 	r.raftState.setState(state)
+	var epoch uint64
+	if observed && state == Leader {
+		epoch = r.instrumentation.leadershipEpoch.Add(1)
+	}
+	var after time.Time
+	if observed {
+		after = time.Now()
+	}
 	if oldState != state {
+		r.instrumentation.emit(InstrumentationEvent{
+			Type:                 InstrumentationRoleChanged,
+			Stream:               InstrumentationStreamRaftState,
+			SourceWindowStart:    before,
+			SourceWindowEnd:      after,
+			LeadershipEpoch:      epoch,
+			LeadershipEpochKnown: epoch != 0,
+			OldRole:              oldState,
+			Role:                 state,
+			Origin:               InstrumentationOriginLive,
+		})
 		r.observe(state)
 	}
 }

@@ -214,6 +214,11 @@ type Config struct {
 	// buffered or aggressively consumed.
 	NotifyCh chan<- bool
 
+	// InstrumentationCh receives fixed-size protocol transition metadata. Raft
+	// never waits for this channel: a full or absent consumer drops the event.
+	// Sequence gaps and DroppedInstrumentationEvents make loss observable.
+	InstrumentationCh chan<- InstrumentationEvent
+
 	// LogOutput is used as a sink for logs, unless Logger is specified.
 	// Defaults to os.Stderr.
 	LogOutput io.Writer
