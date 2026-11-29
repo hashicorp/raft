@@ -887,6 +887,12 @@ func (r *Raft) ApplyLog(log Log, timeout time.Duration) ApplyFuture {
 			Extensions: log.Extensions,
 		},
 	}
+	// Apply/ApplyLog promises a future for an admitted command. Connect that
+	// future to Raft shutdown before publishing it so Error cannot remain
+	// blocked if the FSM loop stops with a committed batch still queued.
+	// Shutdown does not cancel or reorder the log: a later FSM response remains
+	// possible, while the caller retains the earlier unknown shutdown result.
+	logFuture.ShutdownCh = r.shutdownCh
 	logFuture.init()
 
 	select {
