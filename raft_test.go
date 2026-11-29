@@ -917,6 +917,39 @@ func TestRaft_AddKnownPeer(t *testing.T) {
 	}
 }
 
+type failNextStore struct {
+	LogStore
+	fail atomic.Bool
+}
+
+func (s *failNextStore) StoreLogs(logs []*Log) error {
+	if s.fail.Swap(false) {
+		return errors.New("injected store failure")
+	}
+	return s.LogStore.StoreLogs(logs)
+}
+
+func TestRaft_FailedConfigurationLogKeepsLatestConfiguration(t *testing.T) {
+	c := MakeCluster(3, t, nil)
+	defer c.Close()
+
+	leader := c.Leader()
+	before := leader.getLatestConfiguration()
+
+	store := &failNextStore{LogStore: leader.logs}
+	store.fail.Store(true)
+	leader.logs = store
+
+	err := leader.AddVoter("new-server", ServerAddress("new-address"), 0, 0).Error()
+	require.EqualError(t, err, "injected store failure")
+
+	// The failed configuration entry was never persisted, so the leader must
+	// keep using the persisted configuration for quorum decisions.
+	require.Equal(t, before, leader.getLatestConfiguration())
+	_, replicated := leader.leaderState.replState["new-server"]
+	require.False(t, replicated, "replication to an unpersisted voter was started")
+}
+
 func TestRaft_RemoveUnknownPeer(t *testing.T) {
 	// Make a cluster
 	c := MakeCluster(3, t, nil)
