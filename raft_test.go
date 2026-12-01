@@ -2170,6 +2170,42 @@ func TestRaft_VerifyLeader_PartialConnect(t *testing.T) {
 	}
 }
 
+func TestRaft_VerifyLeader_RemovedLeaderDoesNotCountSelf(t *testing.T) {
+	voterID := ServerID("voter")
+	repl := &followerReplication{
+		notify:   make(map[*verifyFuture]struct{}),
+		notifyCh: make(chan struct{}, 1),
+	}
+	r := &Raft{
+		localID:  ServerID("removed-leader"),
+		verifyCh: make(chan *verifyFuture, 1),
+		configurations: configurations{latest: Configuration{Servers: []Server{
+			{ID: voterID, Suffrage: Voter},
+			{ID: ServerID("voter-2"), Suffrage: Voter},
+			{ID: ServerID("voter-3"), Suffrage: Voter},
+		}}},
+	}
+	r.leaderState.notify = make(map[*verifyFuture]struct{})
+	r.leaderState.replState = map[ServerID]*followerReplication{voterID: repl}
+
+	v := &verifyFuture{}
+	v.init()
+	r.verifyLeader(v)
+	if v.quorumSize != 2 {
+		t.Fatalf("expected quorum size 2, got %d", v.quorumSize)
+	}
+
+	repl.notifyAll(true)
+	if v.votes != 1 {
+		t.Fatalf("expected one voter acknowledgement, got %d votes", v.votes)
+	}
+	select {
+	case <-r.verifyCh:
+		t.Fatalf("verification completed without a quorum of voters")
+	default:
+	}
+}
+
 func TestRaft_NotifyCh(t *testing.T) {
 	ch := make(chan bool, 1)
 	conf := inmemConfig(t)
