@@ -394,6 +394,23 @@ func TestNetworkTransport_AppendEntriesPipeline_CloseStreams(t *testing.T) {
 			t.Fatalf("err: %v", err)
 		}
 
+		// Complete one round trip before closing the streams, so the
+		// connection has been accepted by trans1. A connection accepted after
+		// CloseStreams gets the new stream context and stays open.
+		if cancelStreams {
+			if _, err := pipeline.AppendEntries(&args, new(AppendEntriesResponse)); err != nil {
+				t.Fatalf("err: %v", err)
+			}
+			select {
+			case ready := <-pipeline.Consumer():
+				if err := ready.Error(); err != nil {
+					t.Fatalf("err: %v", err)
+				}
+			case <-time.After(200 * time.Millisecond):
+				t.Fatalf("timeout waiting for the first response")
+			}
+		}
+
 		for i := 0; i < 100; i++ {
 			// On the last one, close the streams on the transport one.
 			if cancelStreams && i == 10 {
