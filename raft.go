@@ -1023,7 +1023,10 @@ func (r *Raft) leadershipTransfer(id ServerID, address ServerAddress, repl *foll
 	// heartbeats are still coming in.
 
 	// Step 3: send TimeoutNow message to target server.
-	err := r.trans.TimeoutNow(id, address, &TimeoutNowRequest{RPCHeader: r.getRPCHeader()}, &TimeoutNowResponse{})
+	err := r.trans.TimeoutNow(id, address, &TimeoutNowRequest{
+		RPCHeader: r.getRPCHeader(),
+		Term:      repl.currentTerm,
+	}, &TimeoutNowResponse{})
 	if err != nil {
 		err = fmt.Errorf("failed to make TimeoutNow RPC to %v: %v", id, err)
 	}
@@ -2230,10 +2233,46 @@ func (r *Raft) initiateLeadershipTransfer(id *ServerID, address *ServerAddress) 
 
 // timeoutNow is what happens when a server receives a TimeoutNowRequest.
 func (r *Raft) timeoutNow(rpc RPC, req *TimeoutNowRequest) {
+	resp := &TimeoutNowResponse{
+		RPCHeader: r.getRPCHeader(),
+	}
+	var rpcErr error
+	defer func() {
+		rpc.Respond(resp, rpcErr)
+	}()
+
+	currentTerm := r.getCurrentTerm()
+	// Ignore an older term. A zero term is allowed for backwards compatibility
+	// with older leaders that do not populate TimeoutNowRequest.Term.
+	if req.Term != 0 && req.Term < currentTerm {
+		r.logger.Warn("rejecting TimeoutNow request with older term",
+			"term", req.Term,
+			"current-term", currentTerm)
+		return
+	}
+
+	// Per Raft §5.1, if we see a newer term, update currentTerm and transition
+	// to follower. If we were not already a follower, return without starting
+	// an election so we can catch up to the newer term's leader first.
+	wasFollower := r.getState() == Follower
+	if req.Term > currentTerm {
+		r.setState(Follower)
+		r.setCurrentTerm(req.Term)
+		r.setLeader("", "")
+		if !wasFollower {
+			return
+		}
+	}
+
+	if r.getState() != Follower {
+		r.logger.Warn("rejecting TimeoutNow request since node is not a follower",
+			"state", r.getState())
+		return
+	}
+
 	r.setLeader("", "")
 	r.setState(Candidate)
 	r.candidateFromLeadershipTransfer.Store(true)
-	rpc.Respond(&TimeoutNowResponse{}, nil)
 }
 
 // setLatestConfiguration stores the latest configuration and updates a copy of it.

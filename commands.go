@@ -205,6 +205,9 @@ func (r *InstallSnapshotResponse) GetRPCHeader() RPCHeader {
 // start an election.
 type TimeoutNowRequest struct {
 	RPCHeader
+
+	// Term is the leader's current term.
+	Term uint64
 }
 
 // GetRPCHeader - See WithRPCHeader.

@@ -2869,6 +2869,200 @@ func TestRaft_LeadershipTransferStopRightAway(t *testing.T) {
 	}
 }
 
+type timeoutNowCaptureTransport struct {
+	Transport
+	mu  sync.Mutex
+	req *TimeoutNowRequest
+}
+
+func (t *timeoutNowCaptureTransport) TimeoutNow(id ServerID, target ServerAddress, args *TimeoutNowRequest, resp *TimeoutNowResponse) error {
+	t.mu.Lock()
+	cp := *args
+	t.req = &cp
+	t.mu.Unlock()
+	return nil
+}
+
+func TestRaft_LeadershipTransferPopulatesTimeoutNowTerm(t *testing.T) {
+	_, baseTrans := NewInmemTransport("")
+	trans := &timeoutNowCaptureTransport{Transport: baseTrans}
+	conf := inmemConfig(t)
+	conf.LocalID = ServerID("leader")
+	r := &Raft{
+		leaderState: leaderState{},
+		logger:      hclog.New(nil),
+		trans:       trans,
+		localID:     conf.LocalID,
+		localAddr:   ServerAddress("leader-addr"),
+	}
+	r.conf.Store(*conf)
+	r.setupLeaderState()
+	r.protocolVersion = ProtocolVersionMax
+
+	stopCh := make(chan struct{})
+	doneCh := make(chan error, 1)
+	repl := &followerReplication{
+		currentTerm: 7,
+		nextIndex:   1,
+	}
+
+	r.leadershipTransfer(ServerID("target"), ServerAddress("target-addr"), repl, stopCh, doneCh)
+	require.NoError(t, <-doneCh)
+
+	trans.mu.Lock()
+	defer trans.mu.Unlock()
+	require.NotNil(t, trans.req)
+	require.Equal(t, uint64(7), trans.req.Term)
+}
+
+func TestRaft_TimeoutNowRejectedOnLeader(t *testing.T) {
+	c := MakeCluster(3, t, nil)
+	defer c.Close()
+
+	// Ensure leader term is >= 2 so termBefore-1 is a non-zero stale term.
+	if c.Leader().CurrentTerm() < 2 {
+		require.NoError(t, c.Leader().LeadershipTransfer().Error())
+	}
+	leader := c.Leader()
+	termBefore := leader.CurrentTerm()
+	require.GreaterOrEqual(t, termBefore, uint64(2))
+
+	_, trans := NewInmemTransport("")
+	trans.Connect(leader.localAddr, c.trans[c.IndexOf(leader)])
+
+	for _, tc := range []struct {
+		name string
+		term uint64
+	}{
+		{name: "stale term", term: termBefore - 1},
+		{name: "zero term (legacy peer)", term: 0},
+		{name: "current term", term: termBefore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp TimeoutNowResponse
+			err := trans.TimeoutNow(leader.localID, leader.localAddr, &TimeoutNowRequest{
+				RPCHeader: RPCHeader{
+					ProtocolVersion: ProtocolVersionMax,
+					ID:              []byte("stale-peer"),
+					Addr:            []byte("stale-peer"),
+				},
+				Term: tc.term,
+			}, &resp)
+			require.NoError(t, err)
+			require.Equal(t, Leader, leader.State(), "healthy Leader must not step down on TimeoutNow")
+			require.Equal(t, termBefore, leader.CurrentTerm(), "healthy Leader must not bump term on TimeoutNow")
+			require.False(t, leader.candidateFromLeadershipTransfer.Load())
+		})
+	}
+}
+
+func TestRaft_TimeoutNowStaleTermRejectedOnFollower(t *testing.T) {
+	c := MakeCluster(3, t, nil)
+	defer c.Close()
+
+	// Ensure cluster term is >= 2 so termBefore-1 is a non-zero stale term.
+	if c.Leader().CurrentTerm() < 2 {
+		require.NoError(t, c.Leader().LeadershipTransfer().Error())
+	}
+	leader := c.Leader()
+	termBefore := leader.CurrentTerm()
+	require.GreaterOrEqual(t, termBefore, uint64(2))
+
+	follower := c.Followers()[0]
+	require.Eventually(t, func() bool {
+		return follower.CurrentTerm() == termBefore
+	}, 2*time.Second, 10*time.Millisecond)
+
+	_, trans := NewInmemTransport("")
+	trans.Connect(follower.localAddr, c.trans[c.IndexOf(follower)])
+
+	var resp TimeoutNowResponse
+	err := trans.TimeoutNow(follower.localID, follower.localAddr, &TimeoutNowRequest{
+		RPCHeader: RPCHeader{
+			ProtocolVersion: ProtocolVersionMax,
+			ID:              []byte("stale-peer"),
+			Addr:            []byte("stale-peer"),
+		},
+		Term: termBefore - 1,
+	}, &resp)
+	require.NoError(t, err)
+
+	require.Equal(t, Follower, follower.State(), "follower must ignore stale-term TimeoutNow")
+	require.Equal(t, termBefore, follower.CurrentTerm(), "follower must not bump term on stale-term TimeoutNow")
+	require.False(t, follower.candidateFromLeadershipTransfer.Load())
+	require.Equal(t, leader.localID, c.Leader().localID)
+}
+
+func TestRaft_TimeoutNowNewerTermStepsDownLeader(t *testing.T) {
+	c := MakeCluster(3, t, nil)
+	defer c.Close()
+
+	leader := c.Leader()
+	termBefore := leader.CurrentTerm()
+
+	// Lengthen leader's timeouts before isolating it so after stepping down
+	// to Follower it does not immediately time out into a new election.
+	cfg := leader.config()
+	cfg.ElectionTimeout = 2 * time.Second
+	cfg.HeartbeatTimeout = 2 * time.Second
+	leader.conf.Store(cfg)
+
+	// Isolate leader from peers so no peer RPCs interfere after step-down.
+	c.Disconnect(leader.localAddr)
+
+	_, trans := NewInmemTransport("")
+	trans.Connect(leader.localAddr, c.trans[c.IndexOf(leader)])
+
+	newerTerm := termBefore + 5
+	var resp TimeoutNowResponse
+	err := trans.TimeoutNow(leader.localID, leader.localAddr, &TimeoutNowRequest{
+		RPCHeader: RPCHeader{
+			ProtocolVersion: ProtocolVersionMax,
+			ID:              []byte("newer-leader"),
+			Addr:            []byte("newer-leader"),
+		},
+		Term: newerTerm,
+	}, &resp)
+	require.NoError(t, err)
+
+	require.Equal(t, Follower, leader.State(), "leader seeing newer-term TimeoutNow must step down to Follower")
+	require.Equal(t, newerTerm, leader.CurrentTerm(), "leader seeing newer-term TimeoutNow must update currentTerm")
+	require.False(t, leader.candidateFromLeadershipTransfer.Load(), "stepped-down leader must not immediately campaign")
+}
+
+func TestRaft_TimeoutNowZeroTermAcceptedOnFollower(t *testing.T) {
+	c := MakeCluster(3, t, nil)
+	defer c.Close()
+
+	leader := c.Leader()
+	follower := c.Followers()[0]
+
+	// Ensure follower is caught up so its leadership-transfer election succeeds.
+	require.NoError(t, leader.Barrier(time.Second).Error())
+	require.Eventually(t, func() bool {
+		return follower.LastIndex() == leader.LastIndex()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	_, trans := NewInmemTransport("")
+	trans.Connect(follower.localAddr, c.trans[c.IndexOf(follower)])
+
+	var resp TimeoutNowResponse
+	err := trans.TimeoutNow(follower.localID, follower.localAddr, &TimeoutNowRequest{
+		RPCHeader: RPCHeader{
+			ProtocolVersion: ProtocolVersionMax,
+			ID:              []byte(leader.localID),
+			Addr:            []byte(leader.localAddr),
+		},
+		Term: 0,
+	}, &resp)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return follower.State() == Leader
+	}, 2*time.Second, 10*time.Millisecond, "follower should become leader on zero-term TimeoutNow for rolling-upgrade compatibility")
+	require.Equal(t, follower.localID, c.Leader().localID)
+}
+
 func TestRaft_GetConfigurationNoBootstrap(t *testing.T) {
 	c := MakeCluster(2, t, nil)
 	defer c.Close()
