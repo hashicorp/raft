@@ -518,8 +518,11 @@ func (r *Raft) pipelineSend(s *followerReplication, p AppendPipeline, nextIdx *u
 
 	// Pipeline the append entries
 	if _, err := p.AppendEntries(req, new(AppendEntriesResponse)); err != nil {
-		r.logger.Error("failed to pipeline appendEntries", "peer", s.peer, "error", err)
-		return true
+			s.peerLock.RLock()
+			peer := s.peer
+			s.peerLock.RUnlock()
+			r.logger.Error("failed to pipeline appendEntries", "peer", peer, "error", err)
+			return true
 	}
 
 	// Increase the next send log to avoid re-sending old logs
@@ -644,9 +647,12 @@ func appendStats(peer string, start time.Time, logs float32, skipLegacy bool) {
 
 // handleStaleTerm is used when a follower indicates that we have a stale term.
 func (r *Raft) handleStaleTerm(s *followerReplication) {
-	r.logger.Error("peer has newer term, stopping replication", "peer", s.peer)
-	s.notifyAll(false) // No longer leader
-	asyncNotifyCh(s.stepDown)
+        s.peerLock.RLock()
+        peer := s.peer
+        s.peerLock.RUnlock()
+        r.logger.Error("peer has newer term, stopping replication", "peer", peer)
+        s.notifyAll(false) // No longer leader
+        asyncNotifyCh(s.stepDown)
 }
 
 // updateLastAppended is used to update follower replication state after a
@@ -657,7 +663,10 @@ func updateLastAppended(s *followerReplication, req *AppendEntriesRequest) {
 	if logs := req.Entries; len(logs) > 0 {
 		last := logs[len(logs)-1]
 		atomic.StoreUint64(&s.nextIndex, last.Index+1)
-		s.commitment.match(s.peer.ID, last.Index)
+		s.peerLock.RLock()
+		peerID := s.peer.ID
+		s.peerLock.RUnlock()
+		s.commitment.match(peerID, last.Index)
 	}
 
 	// Notify still leader
