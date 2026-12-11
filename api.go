@@ -928,6 +928,14 @@ func (r *Raft) Barrier(timeout time.Duration) Future {
 // VerifyLeader is used to ensure this peer is still the leader. It may be used
 // to prevent returning stale data from the FSM after the peer has lost
 // leadership.
+//
+// VerifyLeader does not wait for the leader's FSM to apply the entries
+// committed before the call: when it returns, the FSM may still lag the
+// commit index. A read that needs the FSM to reflect every write committed
+// before it must also wait for application, for example by issuing a Barrier
+// before reading, or read the FSM first and then call VerifyLeader (with a
+// term check) so the state returned was read while this peer was still the
+// leader.
 func (r *Raft) VerifyLeader() Future {
 	metrics.IncrCounter([]string{"raft", "verify_leader"}, 1)
 	verifyFuture := &verifyFuture{}
