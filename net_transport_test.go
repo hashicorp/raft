@@ -908,3 +908,51 @@ func TestNetworkTransport_ListenBackoff(t *testing.T) {
 	require.True(t, numLogs > 10)
 	require.True(t, numLogs < 13)
 }
+
+func TestNetworkTransport_CloseReleasesPooledConnsAndCancelsStreams(t *testing.T) {
+	trans1, err := NewTCPTransportWithLogger("127.0.0.1:0", nil, 2, time.Second, newTestLogger(t))
+	require.NoError(t, err)
+	defer func() { _ = trans1.Close() }()
+
+	trans2, err := NewTCPTransportWithLogger("127.0.0.1:0", nil, 2, time.Second, newTestLogger(t))
+	require.NoError(t, err)
+	defer func() { _ = trans2.Close() }()
+
+	rpcDone := make(chan struct{})
+	go func() {
+		defer close(rpcDone)
+		select {
+		case rpc := <-trans2.Consumer():
+			rpc.Respond(&AppendEntriesResponse{Term: 1, Success: true}, nil)
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	var resp AppendEntriesResponse
+	require.NoError(t, trans1.AppendEntries("node2", trans2.LocalAddr(), &AppendEntriesRequest{Term: 1}, &resp))
+	<-rpcDone
+
+	trans1.connPoolLock.Lock()
+	pooledBefore := len(trans1.connPool[trans2.LocalAddr()])
+	require.Equal(t, 1, pooledBefore)
+	pooledConn := trans1.connPool[trans2.LocalAddr()][0].conn
+	trans1.connPoolLock.Unlock()
+
+	streamCtx1 := trans1.getStreamContext()
+
+	require.NoError(t, trans1.Close())
+
+	trans1.connPoolLock.Lock()
+	pooledAfter := len(trans1.connPool[trans2.LocalAddr()])
+	trans1.connPoolLock.Unlock()
+	require.Equal(t, 0, pooledAfter, "connPool should be cleared on Close")
+
+	err = pooledConn.SetDeadline(time.Now().Add(time.Second))
+	require.Error(t, err, "pooled outbound TCP connection should be closed on Close")
+
+	select {
+	case <-streamCtx1.Done():
+	default:
+		t.Fatal("streamCtx should be canceled on Close")
+	}
+}
