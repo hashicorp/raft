@@ -3098,6 +3098,35 @@ func TestRaft_InstallSnapshot_InvalidPeers(t *testing.T) {
 	require.Contains(t, resp.Error.Error(), "failed to decode peers")
 }
 
+func TestRaft_InstallSnapshot_StaleSnapshotIgnored(t *testing.T) {
+	_, transport := NewInmemTransport("")
+	r := &Raft{
+		trans:  transport,
+		logger: hclog.New(nil),
+	}
+	r.setLastApplied(503)
+	r.setLastSnapshot(503, 2)
+
+	req := &InstallSnapshotRequest{
+		SnapshotVersion: SnapshotVersionMax,
+		LastLogIndex:    302,
+		LastLogTerm:     2,
+		Configuration:   EncodeConfiguration(Configuration{}),
+	}
+	chResp := make(chan RPCResponse, 1)
+	rpc := RPC{
+		Reader:   new(bytes.Buffer),
+		RespChan: chResp,
+	}
+	r.installSnapshot(rpc, req)
+	resp := <-chResp
+	require.NoError(t, resp.Error)
+	require.True(t, resp.Response.(*InstallSnapshotResponse).Success)
+	require.Equal(t, uint64(503), r.getLastApplied())
+	idx, _ := r.getLastSnapshot()
+	require.Equal(t, uint64(503), idx)
+}
+
 func TestRaft_VoteNotGranted_WhenNodeNotInCluster(t *testing.T) {
 	// Make a cluster
 	c := MakeCluster(3, t, nil)
