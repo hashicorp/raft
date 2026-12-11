@@ -1877,6 +1877,18 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 		r.setLeader(r.trans.DecodePeer(req.Leader), ServerID(req.ID))
 	}
 
+	// Ignore a snapshot that is older than what we have already applied.
+	// Installing it would restore the FSM from older state and move
+	// lastApplied backwards.
+	if req.LastLogIndex < r.getLastApplied() {
+		r.logger.Info("ignoring installSnapshot request for already-applied index",
+			"snapshot-index", req.LastLogIndex,
+			"last-applied", r.getLastApplied())
+		resp.Success = true
+		r.setLastContact()
+		return
+	}
+
 	// Create a new snapshot
 	var reqConfiguration Configuration
 	var reqConfigurationIndex uint64
