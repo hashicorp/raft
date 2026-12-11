@@ -338,6 +338,21 @@ func (n *NetworkTransport) Close() error {
 		close(n.shutdownCh)
 		_ = n.stream.Close()
 		n.shutdown = true
+
+		n.connPoolLock.Lock()
+		for k, e := range n.connPool {
+			for _, conn := range e {
+				_ = conn.Release()
+			}
+			delete(n.connPool, k)
+		}
+		n.connPoolLock.Unlock()
+
+		n.streamCtxLock.Lock()
+		if n.streamCancel != nil {
+			n.streamCancel()
+		}
+		n.streamCtxLock.Unlock()
 	}
 	return nil
 }
