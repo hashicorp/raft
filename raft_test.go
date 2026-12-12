@@ -3077,6 +3077,332 @@ func TestRaft_ReloadConfigValidates(t *testing.T) {
 // Storage errors handled properly.
 // Commit index updated properly.
 
+type snapshotInstallFaultStore struct {
+	LogStore
+	readIndex uint64
+	readErr   error
+	deleteErr error
+}
+
+func (s *snapshotInstallFaultStore) GetLog(index uint64, entry *Log) error {
+	if index == s.readIndex {
+		return s.readErr
+	}
+	return s.LogStore.GetLog(index, entry)
+}
+
+func (s *snapshotInstallFaultStore) DeleteRange(min, max uint64) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	return s.LogStore.DeleteRange(min, max)
+}
+
+type snapshotInstallNonmonotonicStore struct{ LogStore }
+
+func (*snapshotInstallNonmonotonicStore) IsMonotonic() bool { return false }
+
+func snapshotInstallConfiguration(ids ...string) Configuration {
+	var configuration Configuration
+	for _, id := range ids {
+		configuration.Servers = append(configuration.Servers, Server{
+			Suffrage: Voter, ID: ServerID(id), Address: ServerAddress(id),
+		})
+	}
+	return configuration
+}
+
+func snapshotInstallFollower(t *testing.T, entries []*Log) (*Raft, *MockFSM, *bytes.Buffer) {
+	t.Helper()
+	conf := inmemConfig(t)
+	conf.LocalID = "follower"
+	conf.TrailingLogs = 10
+	conf.skipStartup = true
+	output := new(bytes.Buffer)
+	conf.Logger = hclog.New(&hclog.LoggerOptions{Output: output, Level: hclog.Debug})
+	_, transport := NewInmemTransport("follower")
+	t.Cleanup(func() { require.NoError(t, transport.Close()) })
+	store := NewInmemStore()
+	fsm := new(MockFSM)
+	r, err := NewRaft(conf, fsm, store, store, NewInmemSnapshotStore(), transport)
+	require.NoError(t, err)
+	// Only the FSM worker runs: this test is the sole Raft main-thread writer.
+	r.goFunc(r.runFSM)
+	t.Cleanup(func() { require.NoError(t, r.Shutdown().Error()) })
+	if len(entries) > 0 {
+		responses := make(chan RPCResponse, 1)
+		r.appendEntries(RPC{RespChan: responses}, &AppendEntriesRequest{
+			Term: 1, Leader: []byte("leader"), Entries: entries,
+		})
+		response := <-responses
+		require.NoError(t, response.Error)
+		require.True(t, response.Response.(*AppendEntriesResponse).Success)
+	}
+	return r, fsm, output
+}
+
+func snapshotInstallRPC(t *testing.T, configuration Configuration, configurationIndex, snapshotIndex uint64) (RPC, *InstallSnapshotRequest, <-chan RPCResponse) {
+	t.Helper()
+	payload, err := encodeMsgPack([][]byte{[]byte("snapshot command")})
+	require.NoError(t, err)
+	responses := make(chan RPCResponse, 1)
+	return RPC{Reader: bytes.NewReader(payload.Bytes()), RespChan: responses}, &InstallSnapshotRequest{
+		SnapshotVersion: 1,
+		Term:            1, Leader: []byte("leader"),
+		LastLogIndex: snapshotIndex, LastLogTerm: 1,
+		Configuration:      EncodeConfiguration(configuration),
+		ConfigurationIndex: configurationIndex,
+		Size:               int64(payload.Len()),
+	}, responses
+}
+
+func snapshotInstallAssertConfiguration(t *testing.T, r *Raft, latest Configuration, latestIndex uint64, committed Configuration, committedIndex uint64) {
+	t.Helper()
+	assert.Equal(t, latest, r.configurations.latest)
+	assert.Equal(t, latestIndex, r.configurations.latestIndex)
+	assert.Equal(t, committed, r.configurations.committed)
+	assert.Equal(t, committedIndex, r.configurations.committedIndex)
+	future := r.GetConfiguration()
+	require.NoError(t, future.Error())
+	assert.Equal(t, latest, future.Configuration())
+}
+
+func TestRaft_InstallSnapshot_KeepsLatestConfiguration(t *testing.T) {
+	base := snapshotInstallConfiguration("leader", "follower", "other")
+	newer := snapshotInstallConfiguration("leader", "follower", "other", "new")
+	newest := snapshotInstallConfiguration("leader", "follower", "new")
+	_, encoder := NewInmemTransport("encoder")
+	t.Cleanup(func() { require.NoError(t, encoder.Close()) })
+	tests := []struct {
+		name           string
+		suffix         []*Log
+		latest         Configuration
+		latestIndex    uint64
+		committed      Configuration
+		committedIndex uint64
+		falseMonotonic bool
+		compactionErr  bool
+	}{
+		{
+			name: "uncommitted_configuration_at_3",
+			suffix: []*Log{
+				{Index: 3, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(newer)},
+			},
+			latest: newer, latestIndex: 3, committed: base, committedIndex: 1,
+		},
+		{
+			name: "ordered_changes_with_command_and_noop",
+			suffix: []*Log{
+				{Index: 3, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(newer)},
+				{Index: 4, Term: 1, Type: LogCommand, Data: []byte("must not apply")},
+				{Index: 5, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(newest)},
+				{Index: 6, Term: 1, Type: LogNoop},
+			},
+			latest: newest, latestIndex: 5, committed: newer, committedIndex: 3,
+		},
+		{
+			name: "explicitly_nonmonotonic",
+			suffix: []*Log{
+				{Index: 3, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(newer)},
+			},
+			latest: newer, latestIndex: 3, committed: base, committedIndex: 1, falseMonotonic: true,
+		},
+		{
+			name: "deprecated_add",
+			suffix: []*Log{
+				{Index: 3, Term: 1, Type: LogAddPeerDeprecated, Data: encodePeers(newer, encoder)},
+			},
+			latest: newer, latestIndex: 3, committed: base, committedIndex: 1,
+		},
+		{
+			name: "deprecated_remove",
+			suffix: []*Log{
+				{Index: 3, Term: 1, Type: LogRemovePeerDeprecated, Data: encodePeers(newest, encoder)},
+			},
+			latest: newest, latestIndex: 3, committed: base, committedIndex: 1,
+		},
+		{
+			name: "compaction_failure_is_nonfatal",
+			suffix: []*Log{
+				{Index: 3, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(newer)},
+			},
+			latest: newer, latestIndex: 3, committed: base, committedIndex: 1, compactionErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entries := append([]*Log{
+				{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(base)},
+				{Index: 2, Term: 1, Type: LogCommand, Data: []byte("snapshot command")},
+			}, tt.suffix...)
+			r, fsm, output := snapshotInstallFollower(t, entries)
+			var before []Log
+			for _, entry := range tt.suffix {
+				var stored Log
+				require.NoError(t, r.logs.GetLog(entry.Index, &stored))
+				before = append(before, stored)
+			}
+			if tt.falseMonotonic {
+				r.logs = &snapshotInstallNonmonotonicStore{r.logs}
+			}
+			if tt.compactionErr {
+				conf := r.config()
+				conf.TrailingLogs = 0
+				r.conf.Store(conf)
+				r.logs = &snapshotInstallFaultStore{LogStore: r.logs, deleteErr: errors.New("injected compaction failure")}
+			}
+			rpc, req, responses := snapshotInstallRPC(t, base, 1, 2)
+			r.installSnapshot(rpc, req)
+			response := <-responses
+			require.NoError(t, response.Error)
+			require.True(t, response.Response.(*InstallSnapshotResponse).Success)
+			snapshotInstallAssertConfiguration(t, r, tt.latest, tt.latestIndex, tt.committed, tt.committedIndex)
+			for _, expected := range before {
+				var stored Log
+				require.NoError(t, r.logs.GetLog(expected.Index, &stored))
+				assert.Equal(t, expected, stored)
+			}
+			assert.Equal(t, uint64(2), r.getLastApplied())
+			snapshotIndex, snapshotTerm := r.getLastSnapshot()
+			assert.Equal(t, uint64(2), snapshotIndex)
+			assert.Equal(t, uint64(1), snapshotTerm)
+			assert.Equal(t, [][]byte{[]byte("snapshot command")}, fsm.Logs())
+			if tt.compactionErr {
+				assert.Contains(t, output.String(), "injected compaction failure")
+			}
+		})
+	}
+}
+
+func TestRaft_InstallSnapshot_ConfigurationGuards(t *testing.T) {
+	base := snapshotInstallConfiguration("leader", "follower", "other")
+	newer := snapshotInstallConfiguration("leader", "follower", "other", "new")
+	tests := []struct {
+		name          string
+		entries       []*Log
+		snapshot      Configuration
+		snapshotIndex uint64
+		configIndex   uint64
+		monotonic     bool
+	}{
+		{name: "empty_log", snapshot: base, snapshotIndex: 2, configIndex: 1},
+		{
+			name: "no_suffix", snapshot: base, snapshotIndex: 2, configIndex: 1,
+			entries: []*Log{
+				{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(base)},
+				{Index: 2, Term: 1, Type: LogCommand, Data: []byte("snapshot command")},
+			},
+		},
+		{
+			name: "command_only_suffix", snapshot: base, snapshotIndex: 2, configIndex: 1,
+			entries: []*Log{
+				{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(base)},
+				{Index: 2, Term: 1, Type: LogCommand},
+				{Index: 3, Term: 1, Type: LogCommand, Data: []byte("must not apply")},
+			},
+		},
+		{
+			name: "snapshot_overrides_older_log", snapshot: newer, snapshotIndex: 4, configIndex: 4,
+			entries: []*Log{
+				{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(base)},
+				{Index: 2, Term: 1, Type: LogCommand},
+				{Index: 3, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(base)},
+			},
+		},
+		{
+			name: "configuration_at_snapshot_boundary_is_not_replayed", snapshot: newer, snapshotIndex: 2, configIndex: 2,
+			entries: []*Log{
+				{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(base)},
+				{Index: 2, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(base)},
+				{Index: 3, Term: 1, Type: LogNoop},
+			},
+		},
+		{
+			name: "monotonic_store_discards_newer_membership", snapshot: base, snapshotIndex: 2, configIndex: 1, monotonic: true,
+			entries: []*Log{
+				{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(base)},
+				{Index: 2, Term: 1, Type: LogCommand},
+				{Index: 3, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(newer)},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, fsm, _ := snapshotInstallFollower(t, tt.entries)
+			if tt.monotonic {
+				r.logs = &MockMonotonicLogStore{s: r.logs}
+			}
+			rpc, req, responses := snapshotInstallRPC(t, tt.snapshot, tt.configIndex, tt.snapshotIndex)
+			r.installSnapshot(rpc, req)
+			response := <-responses
+			require.NoError(t, response.Error)
+			require.True(t, response.Response.(*InstallSnapshotResponse).Success)
+			snapshotInstallAssertConfiguration(t, r, tt.snapshot, tt.configIndex, tt.snapshot, tt.configIndex)
+			assert.Equal(t, tt.snapshotIndex, r.getLastApplied())
+			assert.Equal(t, [][]byte{[]byte("snapshot command")}, fsm.Logs())
+			if tt.monotonic {
+				last, err := r.logs.LastIndex()
+				require.NoError(t, err)
+				assert.Zero(t, last)
+				var entry Log
+				assert.ErrorIs(t, r.logs.GetLog(3, &entry), ErrLogNotFound)
+			} else {
+				for _, expected := range tt.entries {
+					var stored Log
+					require.NoError(t, r.logs.GetLog(expected.Index, &stored))
+					assert.Equal(t, *expected, stored)
+				}
+			}
+		})
+	}
+}
+
+func TestRaft_InstallSnapshot_ConfigurationReplayErrors(t *testing.T) {
+	base := snapshotInstallConfiguration("leader", "follower", "other")
+	newer := snapshotInstallConfiguration("leader", "follower", "other", "new")
+	for _, name := range []string{"read_error", "missing_entry", "deprecated_add_decode", "deprecated_remove_decode", "modern_decode_panic"} {
+		t.Run(name, func(t *testing.T) {
+			r, _, output := snapshotInstallFollower(t, []*Log{
+				{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(base)},
+				{Index: 2, Term: 1, Type: LogCommand},
+				{Index: 3, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(newer)},
+			})
+			rpc, req, responses := snapshotInstallRPC(t, base, 1, 2)
+			switch name {
+			case "read_error":
+				r.logs = &snapshotInstallFaultStore{LogStore: r.logs, readIndex: 3, readErr: errors.New("injected suffix read failure")}
+				require.Panics(t, func() { r.installSnapshot(rpc, req) })
+				assert.Contains(t, output.String(), "injected suffix read failure")
+				assert.Contains(t, output.String(), "index=3")
+			case "missing_entry":
+				require.NoError(t, r.logs.DeleteRange(3, 3))
+				require.Panics(t, func() { r.installSnapshot(rpc, req) })
+				assert.Contains(t, output.String(), ErrLogNotFound.Error())
+				assert.Contains(t, output.String(), "index=3")
+			default:
+				entryType := LogAddPeerDeprecated
+				if name == "deprecated_remove_decode" {
+					entryType = LogRemovePeerDeprecated
+				} else if name == "modern_decode_panic" {
+					entryType = LogConfiguration
+				}
+				require.NoError(t, r.logs.StoreLog(&Log{Index: 3, Term: 1, Type: entryType, Data: []byte{0xc1}}))
+				if name == "modern_decode_panic" {
+					require.Panics(t, func() { r.installSnapshot(rpc, req) })
+				} else {
+					r.installSnapshot(rpc, req)
+					assert.Contains(t, output.String(), "failed to decode peers")
+				}
+			}
+			response := <-responses
+			assert.False(t, response.Response.(*InstallSnapshotResponse).Success)
+			if name == "deprecated_add_decode" || name == "deprecated_remove_decode" {
+				require.ErrorContains(t, response.Error, "failed to decode peers")
+			}
+		})
+	}
+}
+
 func TestRaft_InstallSnapshot_InvalidPeers(t *testing.T) {
 	_, transport := NewInmemTransport("")
 	r := &Raft{
