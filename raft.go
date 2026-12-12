@@ -1960,14 +1960,33 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 	r.setLatestConfiguration(reqConfiguration, reqConfigurationIndex)
 	r.setCommittedConfiguration(reqConfiguration, reqConfigurationIndex)
 
-	// Clear old logs if r.logs is a MonotonicLogStore. Otherwise compact the
-	// logs. In both cases, log any errors and continue.
+	// Clear old logs if r.logs is a MonotonicLogStore. Otherwise restore
+	// configurations from the retained suffix before compacting the logs.
+	// Log cleanup errors are nonfatal.
 	if mlogs, ok := r.logs.(MonotonicLogStore); ok && mlogs.IsMonotonic() {
 		if err := r.removeOldLogs(); err != nil {
 			r.logger.Error("failed to reset logs", "error", err)
 		}
-	} else if err := r.compactLogs(req.LastLogIndex); err != nil {
-		r.logger.Error("failed to compact logs", "error", err)
+	} else {
+		lastLogIndex, _ := r.getLastLog()
+		for index := req.LastLogIndex; index < lastLogIndex; {
+			index++
+			var entry Log
+			if err := r.logs.GetLog(index, &entry); err != nil {
+				r.logger.Error("failed to get log", "index", index, "error", err)
+				panic(err)
+			}
+			if err := r.processConfigurationLogEntry(&entry); err != nil {
+				r.logger.Warn("failed to restore configuration",
+					"index", index,
+					"error", err)
+				rpcErr = err
+				return
+			}
+		}
+		if err := r.compactLogs(req.LastLogIndex); err != nil {
+			r.logger.Error("failed to compact logs", "error", err)
+		}
 	}
 
 	r.logger.Info("Installed remote snapshot")
