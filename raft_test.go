@@ -3098,6 +3098,67 @@ func TestRaft_InstallSnapshot_InvalidPeers(t *testing.T) {
 	require.Contains(t, resp.Error.Error(), "failed to decode peers")
 }
 
+// A follower that restarts with a snapshot at index 4 and an empty log
+// store must not treat a delayed AppendEntries carrying entries 1-3
+// (all covered by the snapshot) as new: storing them again would roll
+// its configuration back from {A, F, B} to {A, F}.
+func TestRaft_DelayedAppendEntriesAfterSnapshot(t *testing.T) {
+	conf := inmemConfig(t)
+	conf.LocalID = ServerID("F")
+	conf.skipStartup = true
+
+	_, trans := NewInmemTransport("F")
+	defer func() { _ = trans.Close() }()
+	snapshotConf := Configuration{Servers: []Server{
+		{Suffrage: Voter, ID: "A", Address: "A"},
+		{Suffrage: Voter, ID: "F", Address: "F"},
+		{Suffrage: Voter, ID: "B", Address: "B"},
+	}}
+	snaps := NewInmemSnapshotStore()
+	sink, err := snaps.Create(SnapshotVersionMax, 4, 2, snapshotConf, 4, trans)
+	require.NoError(t, err)
+	_, err = sink.Write([]byte{0x90}) // empty msgpack array, as MockFSM.Restore expects
+	require.NoError(t, err)
+	require.NoError(t, sink.Close())
+
+	stable := NewInmemStore()
+	r, err := NewRaft(conf, &MockFSM{}, stable, stable, snaps, trans)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, r.Shutdown().Error()) }()
+
+	// The snapshot is the last entry this server holds, even though its
+	// log store is empty.
+	lastIdx, lastTerm := r.getLastLog()
+	require.Equal(t, uint64(4), lastIdx)
+	require.Equal(t, uint64(2), lastTerm)
+	require.Equal(t, snapshotConf, r.configurations.latest)
+
+	// Delayed AppendEntries from before the snapshot: entries 1-3, the
+	// last of which carries the older {A, F} configuration.
+	olderConf := Configuration{Servers: snapshotConf.Servers[:2]}
+	chResp := make(chan RPCResponse, 1)
+	r.appendEntries(RPC{RespChan: chResp}, &AppendEntriesRequest{
+		RPCHeader: RPCHeader{
+			ProtocolVersion: ProtocolVersionMax,
+			ID:              []byte("A"),
+			Addr:            []byte("A"),
+		},
+		Term:         2,
+		Leader:       []byte("A"),
+		PrevLogEntry: 0,
+		Entries: []*Log{
+			{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(Configuration{Servers: snapshotConf.Servers[:1]})},
+			{Index: 2, Term: 2, Type: LogNoop},
+			{Index: 3, Term: 2, Type: LogConfiguration, Data: EncodeConfiguration(olderConf)},
+		},
+		LeaderCommitIndex: 4,
+	})
+	rpcResp := <-chResp
+	require.NoError(t, rpcResp.Error)
+	require.True(t, rpcResp.Response.(*AppendEntriesResponse).Success)
+	require.Equal(t, snapshotConf, r.configurations.latest)
+}
+
 func TestRaft_VoteNotGranted_WhenNodeNotInCluster(t *testing.T) {
 	// Make a cluster
 	c := MakeCluster(3, t, nil)
