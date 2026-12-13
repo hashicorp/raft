@@ -603,6 +603,15 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 		return nil, err
 	}
 
+	// If the restored snapshot is ahead of the log store (e.g. the log
+	// was compacted away before shutdown), the snapshot's last entry is
+	// the last entry this server holds. Without this, a delayed
+	// AppendEntries carrying entries the snapshot covers would treat
+	// them as new and could roll the configuration back.
+	if snapshotIndex, snapshotTerm := r.getLastSnapshot(); snapshotIndex > lastLog.Index {
+		r.setLastLog(snapshotIndex, snapshotTerm)
+	}
+
 	if err := r.restoreFromCommittedLogs(); err != nil {
 		return nil, err
 	}

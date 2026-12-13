@@ -1525,8 +1525,14 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 
 		// Delete any conflicting entries, skip any duplicates
 		lastLogIdx, _ := r.getLastLog()
+		lastSnapshotIdx, _ := r.getLastSnapshot()
 		var newEntries []*Log
 		for i, entry := range a.Entries {
+			if entry.Index <= lastSnapshotIdx {
+				// Already covered by our snapshot; not a new entry,
+				// even if it is no longer in the log store.
+				continue
+			}
 			if entry.Index > lastLogIdx {
 				newEntries = a.Entries[i:]
 				break
@@ -1968,6 +1974,14 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 		}
 	} else if err := r.compactLogs(req.LastLogIndex); err != nil {
 		r.logger.Error("failed to compact logs", "error", err)
+	}
+
+	// The snapshot's last entry is now the last entry this server
+	// holds, unless the log store kept entries past it. Without this,
+	// a delayed AppendEntries carrying entries the snapshot covers
+	// would treat them as new and could roll the configuration back.
+	if lastLogIdx, _ := r.getLastLog(); req.LastLogIndex > lastLogIdx {
+		r.setLastLog(req.LastLogIndex, req.LastLogTerm)
 	}
 
 	r.logger.Info("Installed remote snapshot")
