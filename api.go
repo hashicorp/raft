@@ -603,7 +603,17 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 		return nil, err
 	}
 
+	// The FSM loop has to be running before committed logs are replayed: the replay hands batches to
+	// the FSM through a bounded channel and blocks once that channel is full.
+	fsmLoopRunning := !conf.skipStartup
+	if fsmLoopRunning {
+		r.goFunc(r.runFSM)
+	}
+
 	if err := r.restoreFromCommittedLogs(); err != nil {
+		if fsmLoopRunning {
+			close(r.shutdownCh)
+		}
 		return nil, err
 	}
 
@@ -617,6 +627,9 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 			panic(err)
 		}
 		if err := r.processConfigurationLogEntry(&entry); err != nil {
+			if fsmLoopRunning {
+				close(r.shutdownCh)
+			}
 			return nil, err
 		}
 	}
@@ -634,7 +647,6 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 	}
 	// Start the background work.
 	r.goFunc(r.run)
-	r.goFunc(r.runFSM)
 	r.goFunc(r.runSnapshots)
 	return r, nil
 }
