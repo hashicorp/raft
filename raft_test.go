@@ -3501,3 +3501,54 @@ func TestRaft_PreVote_ShouldRejectNonLeader(t *testing.T) {
 		t.Fatalf("expected pre-vote to not be granted, but it was granted, %+v", resp)
 	}
 }
+
+func TestRaft_RestoreCommittedLogsMoreBatchesThanFSMQueue(t *testing.T) {
+	// MaxAppendEntries of 1 makes every committed log its own FSM batch, so a restart replays more
+	// batches than the FSM queue can hold.
+	conf := inmemConfig(t)
+	conf.RestoreCommittedLogs = true
+	conf.MaxAppendEntries = 1
+	conf.SnapshotThreshold = 100000
+	opts := &MakeClusterOpts{
+		Peers:              1,
+		Bootstrap:          true,
+		Conf:               conf,
+		CommitTrackingLogs: true,
+	}
+	c := MakeClusterCustom(t, opts)
+	defer c.Close()
+
+	leader := c.Leader()
+	for i := 0; i < 200; i++ {
+		future := leader.Apply([]byte(fmt.Sprintf("test%d", i)), 0)
+		if err := future.Error(); err != nil {
+			t.Fatalf("apply %d: %v", i, err)
+		}
+	}
+	if err := leader.Shutdown().Error(); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+
+	// Restarting the node replays the committed logs into the FSM before NewRaft returns.
+	_, trans := NewInmemTransport(leader.trans.LocalAddr())
+	cfg := leader.config()
+	type result struct {
+		raft *Raft
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		r, err := NewRaft(&cfg, leader.fsm, leader.logs, leader.stable, leader.snapshots, trans)
+		done <- result{r, err}
+	}()
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("NewRaft: %v", res.err)
+		}
+		c.rafts[0] = res.raft
+	case <-time.After(10 * time.Second):
+		t.Fatal("NewRaft did not return")
+	}
+}
