@@ -964,12 +964,16 @@ func (r *Raft) leaderLoop() {
 // verifyLeader must be called from the main thread for safety.
 // Causes the followers to attempt an immediate heartbeat.
 func (r *Raft) verifyLeader(v *verifyFuture) {
-	// Current leader always votes for self
-	v.votes = 1
+	// The leader counts toward the quorum only if it is a voter in the
+	// latest configuration. A leader that removed or demoted itself keeps
+	// leading until that change commits, but it no longer has a vote.
+	if hasVote(r.configurations.latest, r.localID) {
+		v.votes = 1
+	}
 
 	// Set the quorum size, hot-path for single node
 	v.quorumSize = r.quorumSize()
-	if v.quorumSize == 1 {
+	if v.votes >= v.quorumSize {
 		v.respond(nil)
 		return
 	}
