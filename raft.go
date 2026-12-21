@@ -1471,13 +1471,18 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 	}()
 
 	// Ignore an older term
-	if a.Term < r.getCurrentTerm() {
+	currentTerm := r.getCurrentTerm()
+	if a.Term < currentTerm {
 		return
 	}
 
 	// Increase the term if we see a newer one, also transition to follower
-	// if we ever get an appendEntries call
-	if a.Term > r.getCurrentTerm() || (r.getState() != Follower && !r.candidateFromLeadershipTransfer.Load()) {
+	// if we ever get an appendEntries call. A same-term request steps a
+	// candidate down too, unless it's running a leadership transfer
+	// election; the flag only shields the pre-election term. The re-read of
+	// the current term keeps a heartbeat that raced the transfer
+	// candidate's term bump from reverting it.
+	if a.Term > currentTerm || (a.Term == r.getCurrentTerm() && r.getState() != Follower && !r.candidateFromLeadershipTransfer.Load()) {
 		// Ensure transition to follower
 		r.setState(Follower)
 		r.setCurrentTerm(a.Term)
@@ -2003,7 +2008,12 @@ func (r *Raft) electSelf() <-chan *voteResult {
 	// Increment the term
 	newTerm := r.getCurrentTerm() + 1
 
+	// The transfer flag only shields the pre-election term. Once the term
+	// advances, a same-term AppendEntries from a legitimately elected
+	// leader must be able to depose us (Raft §5.2).
+	leadershipTransfer := r.candidateFromLeadershipTransfer.Load()
 	r.setCurrentTerm(newTerm)
+	r.candidateFromLeadershipTransfer.Store(false)
 	// Construct the request
 	lastIdx, lastTerm := r.getLastEntry()
 	req := &RequestVoteRequest{
@@ -2013,7 +2023,7 @@ func (r *Raft) electSelf() <-chan *voteResult {
 		Candidate:          r.trans.EncodePeer(r.localID, r.localAddr),
 		LastLogIndex:       lastIdx,
 		LastLogTerm:        lastTerm,
-		LeadershipTransfer: r.candidateFromLeadershipTransfer.Load(),
+		LeadershipTransfer: leadershipTransfer,
 	}
 
 	// Construct a function to ask for a vote
@@ -2231,8 +2241,10 @@ func (r *Raft) initiateLeadershipTransfer(id *ServerID, address *ServerAddress) 
 // timeoutNow is what happens when a server receives a TimeoutNowRequest.
 func (r *Raft) timeoutNow(rpc RPC, req *TimeoutNowRequest) {
 	r.setLeader("", "")
-	r.setState(Candidate)
+	// Set the transfer flag before becoming a candidate so a heartbeat
+	// landing in between cannot depose the transfer election.
 	r.candidateFromLeadershipTransfer.Store(true)
+	r.setState(Candidate)
 	rpc.Respond(&TimeoutNowResponse{}, nil)
 }
 
