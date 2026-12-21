@@ -2869,6 +2869,111 @@ func TestRaft_LeadershipTransferStopRightAway(t *testing.T) {
 	}
 }
 
+// startTransferCandidate wires up a single-node cluster whose configuration
+// names two unreachable voters, so the election a leadership transfer starts
+// can never win. It returns the node parked in Candidate state at the
+// election term, plus a second transport that talks to it.
+func startTransferCandidate(t *testing.T, preVoteDisabled bool) (*cluster, *Raft, *InmemTransport) {
+	t.Helper()
+	conf := inmemConfig(t)
+	conf.PreVoteDisabled = preVoteDisabled
+	// The stalled election must not time out during the test.
+	conf.ElectionTimeout = 10 * time.Minute
+
+	c := MakeClusterNoBootstrap(1, t, conf)
+	r := c.rafts[0]
+
+	configuration := Configuration{Servers: []Server{
+		{Suffrage: Voter, ID: r.localID, Address: r.localAddr},
+		{Suffrage: Voter, ID: ServerID("n2"), Address: ServerAddress("n2")},
+		{Suffrage: Voter, ID: ServerID("n3"), Address: ServerAddress("n3")},
+	}}
+	if err := r.BootstrapCluster(configuration).Error(); err != nil {
+		t.Fatalf("bootstrap err: %v", err)
+	}
+
+	// trans2 plays the transferring leader, and later the leader that wins
+	// the election term.
+	_, trans2 := NewInmemTransport("")
+	trans2.Connect(r.localAddr, c.trans[0])
+
+	preTerm := r.getCurrentTerm()
+	var tnResp TimeoutNowResponse
+	if err := trans2.TimeoutNow(r.localID, r.localAddr, &TimeoutNowRequest{
+		RPCHeader: RPCHeader{ProtocolVersion: ProtocolVersionMax},
+	}, &tnResp); err != nil {
+		t.Fatalf("timeoutNow err: %v", err)
+	}
+
+	waitForStateAtTerm(t, r, Candidate, preTerm+1)
+	return c, r, trans2
+}
+
+func waitForStateAtTerm(t *testing.T, r *Raft, state RaftState, term uint64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.State() == state && r.getCurrentTerm() == term {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected %v at term %d, got %v at term %d", state, term, r.State(), r.getCurrentTerm())
+}
+
+func TestRaft_LeadershipTransferCandidateStepDown(t *testing.T) {
+	for _, preVoteDisabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preVoteDisabled=%t", preVoteDisabled), func(t *testing.T) {
+			c, r, trans2 := startTransferCandidate(t, preVoteDisabled)
+			defer c.Close()
+			defer trans2.Close()
+
+			// Once the election term has advanced the transfer flag must be
+			// gone: a leader elected in this term has to be able to depose us.
+			require.False(t, r.candidateFromLeadershipTransfer.Load(),
+				"transfer flag still set after the term advanced")
+
+			// n2 legitimately won this term. Per Raft §5.2 its AppendEntries
+			// must step the candidate down.
+			term := r.getCurrentTerm()
+			var aeResp AppendEntriesResponse
+			require.NoError(t, trans2.AppendEntries(r.localID, r.localAddr, &AppendEntriesRequest{
+				RPCHeader: RPCHeader{ProtocolVersion: ProtocolVersionMax, ID: []byte("n2"), Addr: []byte("n2")},
+				Term:      term,
+				Leader:    []byte("n2"),
+			}, &aeResp))
+			require.Equal(t, term, aeResp.Term)
+
+			waitForStateAtTerm(t, r, Follower, term)
+			leaderAddr, leaderID := r.LeaderWithID()
+			require.Equal(t, ServerAddress("n2"), leaderAddr)
+			require.Equal(t, ServerID("n2"), leaderID)
+		})
+	}
+}
+
+func TestRaft_LeadershipTransferCandidateIgnoresStaleHeartbeat(t *testing.T) {
+	c, r, trans2 := startTransferCandidate(t, false)
+	defer c.Close()
+	defer trans2.Close()
+
+	term := r.getCurrentTerm()
+
+	// A heartbeat from the transferring leader's old term must not abort the
+	// transfer election or roll the term back.
+	var aeResp AppendEntriesResponse
+	require.NoError(t, trans2.AppendEntries(r.localID, r.localAddr, &AppendEntriesRequest{
+		RPCHeader: RPCHeader{ProtocolVersion: ProtocolVersionMax, ID: []byte("n2"), Addr: []byte("n2")},
+		Term:      term - 1,
+		Leader:    []byte("n2"),
+	}, &aeResp))
+
+	// Give the main loop a chance to process the stale heartbeat.
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, Candidate, r.State(), "stale heartbeat deposed the transfer candidate")
+	require.Equal(t, term, r.getCurrentTerm(), "stale heartbeat rolled the term back")
+}
+
 func TestRaft_GetConfigurationNoBootstrap(t *testing.T) {
 	c := MakeCluster(2, t, nil)
 	defer c.Close()
