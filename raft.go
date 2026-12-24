@@ -1174,7 +1174,9 @@ func (r *Raft) restoreUserSnapshot(meta *SnapshotMeta, reader io.Reader) error {
 	case <-r.shutdownCh:
 		return ErrRaftShutdown
 	}
-	if err := fsm.Error(); err != nil {
+	if err := fsm.Error(); err == ErrRaftShutdown {
+		return err
+	} else if err != nil {
 		panic(fmt.Errorf("failed to restore snapshot: %v", err))
 	}
 

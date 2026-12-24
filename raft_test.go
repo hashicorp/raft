@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1792,6 +1793,47 @@ func TestRaft_UserRestore(t *testing.T) {
 			})
 		}
 	}
+}
+
+// blockingRestoreFSM signals when Restore starts and waits before finishing it.
+type blockingRestoreFSM struct {
+	MockFSM
+	started chan struct{}
+	finish  chan struct{}
+}
+
+func (f *blockingRestoreFSM) Restore(inp io.ReadCloser) error {
+	close(f.started)
+	<-f.finish
+	return inp.Close()
+}
+
+func TestRaft_UserRestore_Shutdown(t *testing.T) {
+	fsm := &blockingRestoreFSM{started: make(chan struct{}), finish: make(chan struct{})}
+	c := MakeClusterCustom(t, &MakeClusterOpts{
+		Peers:       1,
+		Bootstrap:   true,
+		Conf:        inmemConfig(t),
+		MakeFSMFunc: func() FSM { return fsm },
+	})
+	defer c.Close()
+	leader := c.Leader()
+
+	restored := make(chan error, 1)
+	go func() {
+		restored <- leader.Restore(&SnapshotMeta{Version: 1, Size: 1}, strings.NewReader("x"), 0)
+	}()
+	<-fsm.started
+	shutdown := leader.Shutdown()
+
+	select {
+	case err := <-restored:
+		require.Equal(t, ErrRaftShutdown, err)
+	case <-time.After(c.longstopTimeout):
+		t.Fatal("timed out waiting for Restore to return")
+	}
+	close(fsm.finish)
+	require.NoError(t, shutdown.Error())
 }
 
 func TestRaft_SendSnapshotFollower(t *testing.T) {
