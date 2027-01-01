@@ -222,6 +222,8 @@ START:
 	// Setup the request
 	if err := r.setupAppendEntries(s, &req, atomic.LoadUint64(&s.nextIndex), lastIndex); err == ErrLogNotFound {
 		goto SEND_SNAP
+	} else if err == ErrLeadershipLost {
+		return true
 	} else if err != nil {
 		return
 	}
@@ -578,6 +580,12 @@ func (r *Raft) setupAppendEntries(s *followerReplication, req *AppendEntriesRequ
 	}
 	if err := r.setNewLogs(req, nextIndex, lastIndex); err != nil {
 		return err
+	}
+	// Another leader may have rewritten the log between the reads above, so
+	// make sure we are still the leader in the same term before sending a
+	// request that mixes entries from two different terms.
+	if r.getState() != Leader || r.getCurrentTerm() != s.currentTerm {
+		return ErrLeadershipLost
 	}
 	return nil
 }
