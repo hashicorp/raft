@@ -579,6 +579,12 @@ func (r *Raft) setupAppendEntries(s *followerReplication, req *AppendEntriesRequ
 	if err := r.setNewLogs(req, nextIndex, lastIndex); err != nil {
 		return err
 	}
+	// The log can be rewritten between the two reads above when this server
+	// steps down. Dropping the request avoids mixing an old predecessor with
+	// entries written by the new leader.
+	if r.getState() != Leader || r.getCurrentTerm() != s.currentTerm {
+		return ErrLeadershipLost
+	}
 	return nil
 }
 
