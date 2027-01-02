@@ -22,6 +22,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestQuorumSizeFollowsLatestConfiguration(t *testing.T) {
+	servers := make([]Server, 5)
+	for i := range servers {
+		servers[i] = Server{ID: ServerID(fmt.Sprintf("s%d", i)), Suffrage: Voter}
+	}
+	r := &Raft{configurations: configurations{latest: Configuration{Servers: servers}}}
+	require.Equal(t, 3, r.quorumSize())
+
+	// A configuration change during a candidacy raises the required majority.
+	r.configurations.latest.Servers = append(
+		r.configurations.latest.Servers,
+		Server{ID: "s5", Suffrage: Voter},
+	)
+	require.Equal(t, 4, r.quorumSize())
+}
+
 func TestRaft_StartStop(t *testing.T) {
 	c := MakeCluster(1, t, nil)
 	c.Close()

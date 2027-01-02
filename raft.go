@@ -314,8 +314,7 @@ func (r *Raft) runCandidate() {
 	preVoteGrantedVotes := 0
 	preVoteRefusedVotes := 0
 	grantedVotes := 0
-	votesNeeded := r.quorumSize()
-	r.logger.Debug("calculated votes needed", "needed", votesNeeded, "term", term)
+	r.logger.Debug("calculated votes needed", "needed", r.quorumSize(), "term", term)
 
 	for r.getState() == Candidate {
 		r.mainThreadSaturation.sleeping()
@@ -346,9 +345,9 @@ func (r *Raft) runCandidate() {
 			}
 
 			// Check if we've won the pre-vote and proceed to election if so
-			if preVoteGrantedVotes >= votesNeeded {
+			if preVoteGrantedVotes >= r.quorumSize() {
 				r.logger.Info("pre-vote successful, starting election", "term", preVote.Term,
-					"tally", preVoteGrantedVotes, "refused", preVoteRefusedVotes, "votesNeeded", votesNeeded)
+					"tally", preVoteGrantedVotes, "refused", preVoteRefusedVotes, "votesNeeded", r.quorumSize())
 				preVoteGrantedVotes = 0
 				preVoteRefusedVotes = 0
 				electionTimer = randomTimeout(electionTimeout)
@@ -357,9 +356,9 @@ func (r *Raft) runCandidate() {
 			}
 			// Check if we've lost the pre-vote and wait for the election to timeout so we can do another time of
 			// prevote.
-			if preVoteRefusedVotes >= votesNeeded {
+			if preVoteRefusedVotes >= r.quorumSize() {
 				r.logger.Info("pre-vote campaign failed, waiting for election timeout", "term", preVote.Term,
-					"tally", preVoteGrantedVotes, "refused", preVoteRefusedVotes, "votesNeeded", votesNeeded)
+					"tally", preVoteGrantedVotes, "refused", preVoteRefusedVotes, "votesNeeded", r.quorumSize())
 			}
 		case vote := <-voteCh:
 			r.mainThreadSaturation.working()
@@ -378,7 +377,7 @@ func (r *Raft) runCandidate() {
 			}
 
 			// Check if we've become the leader
-			if grantedVotes >= votesNeeded {
+			if grantedVotes >= r.quorumSize() {
 				r.logger.Info("election won", "term", vote.Term, "tally", grantedVotes)
 				r.setState(Leader)
 				r.setLeader(r.localAddr, r.localID)
